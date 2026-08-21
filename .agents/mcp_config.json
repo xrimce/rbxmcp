@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "roblox-dex": {
+      "command": "python3",
+      "args": [
+        "/root/rbxmcp/start.py"
+      ],
+      "env": {
+        "PYTHONPATH": "/root/rbxmcp",
+        "RBXMCP_PORT": "8765",
+        "RBXMCP_HOST": "0.0.0.0"
+      }
+    }
+  }
+}
