@@ -3,10 +3,10 @@
     "roblox-dex": {
       "command": "python3",
       "args": [
-        "/root/rbxmcp/start.py"
+        "/teamspace/studios/this_studio/pro/rbxmcp/start.py"
       ],
       "env": {
-        "PYTHONPATH": "/root/rbxmcp",
+        "PYTHONPATH": "/teamspace/studios/this_studio/pro/rbxmcp",
         "RBXMCP_PORT": "8765",
         "RBXMCP_HOST": "0.0.0.0"
       }

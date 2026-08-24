@@ -5,18 +5,20 @@ import websockets
 import uvicorn
 from server.bridge import app as bridge_fastapi
 from server.session import session_manager
+from server.config import config
 from server import mcp_server
 
 async def test_all_tools():
-    # 1. Start bridge server
-    config = uvicorn.Config(bridge_fastapi, host="127.0.0.1", port=8765, log_level="warning", access_log=False)
-    server = uvicorn.Server(config)
+    # 1. Start bridge server on test port 8769
+    config.PORT = 8769
+    uv_config = uvicorn.Config(bridge_fastapi, host="127.0.0.1", port=8769, log_level="warning", access_log=False)
+    server = uvicorn.Server(uv_config)
     server_task = asyncio.create_task(server.serve())
     while not server.started:
         await asyncio.sleep(0.05)
 
     # 2. Connect mock executor
-    ws_uri = "ws://127.0.0.1:8765/ws"
+    ws_uri = "ws://127.0.0.1:8769/ws"
     async with websockets.connect(ws_uri) as ws:
         # Handshake
         await ws.send(json.dumps({

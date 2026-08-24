@@ -1241,6 +1241,485 @@ function DexEngine.getPlayers(includeBackpack)
     return { playerCount = #list, players = list }
 end
 
+-- =====================================================================
+-- 10. ADVANCED REMOTE SPY & NETWORK INTERCEPTOR (COBALT ENGINE)
+-- =====================================================================
+local RemoteSpyEngine = {
+    Active = true,
+    MaxLogs = 500,
+    Stats = { Outgoing = 0, Incoming = 0 },
+    BlockedRemotes = {}, -- [Instance] = true
+    IgnoredRemotes = {}, -- [Instance] = true
+    Listeners = {},
+    Logs = {},
+    AnticheatStatus = { Bypassed = false, Name = "None" }
+}
+
+-- Global bridge export
+if getgenv then
+    getgenv()._MCP_RemoteSpyEngine = RemoteSpyEngine
+    getgenv()._MCP_RemoteLogs = RemoteSpyEngine.Logs
+end
+
+function DexEngine.bypassAnticheat()
+    local bypassed = false
+    local name = "None"
+    pcall(function()
+        if getreg and getgc and isfunctionhooked then
+            local adonisThreads = {}
+            for _, thread in ipairs(getreg()) do
+                if typeof(thread) == "thread" then
+                    local src = debug.info(thread, 1, "s")
+                    if src and (src:match(".Core.Anti") or src:match(".Plugins.Anti_Cheat")) then
+                        table.insert(adonisThreads, thread)
+                    end
+                end
+            end
+
+            if #adonisThreads > 0 then
+                for _, th in ipairs(adonisThreads) do
+                    pcall(coroutine.close, th)
+                end
+
+                local adonisTables = {}
+                for _, tbl in ipairs(getgc(true)) do
+                    if typeof(tbl) == "table" then
+                        if typeof(rawget(tbl, "Detected")) == "function" and rawget(tbl, "RLocked") then
+                            table.insert(adonisTables, tbl)
+                        end
+                    end
+                end
+
+                for _, adonis in ipairs(adonisTables) do
+                    for _, fn in pairs(adonis) do
+                        if typeof(fn) == "function" and not isfunctionhooked(fn) and hookfunction then
+                            pcall(function()
+                                hookfunction(fn, function(...)
+                                    coroutine.yield(coroutine.running())
+                                    return task.wait(9e9)
+                                end)
+                            end)
+                        end
+                    end
+                end
+                bypassed = true
+                name = "Adonis Anti-Cheat"
+            end
+        end
+    end)
+
+    RemoteSpyEngine.AnticheatStatus = { Bypassed = bypassed, Name = name }
+    return { status = bypassed and ("Bypassed " .. name) or "No known anticheats detected", bypassed = bypassed, name = name }
+end
+
+local function recordRemoteLog(inst, className, method, direction, rawArgs, returnVal)
+    if not inst or RemoteSpyEngine.IgnoredRemotes[inst] then return end
+
+    if direction == "CLIENT -> SERVER" or direction == "Outgoing" then
+        RemoteSpyEngine.Stats.Outgoing = RemoteSpyEngine.Stats.Outgoing + 1
+    else
+        RemoteSpyEngine.Stats.Incoming = RemoteSpyEngine.Stats.Incoming + 1
+    end
+
+    local callingScript = nil
+    pcall(function()
+        if getcallingscript then
+            local s = getcallingscript()
+            if typeof(s) == "Instance" then callingScript = s end
+        end
+    end)
+
+    local line = nil
+    local source = nil
+    local isC = false
+    local isExec = (checkcaller and checkcaller()) or false
+
+    for level = 3, 8 do
+        local fn, src, l = debug.info(level, "fsl")
+        if fn and src and src ~= "[C]" then
+            line = l
+            source = src
+            isC = (iscclosure and iscclosure(fn)) or false
+            break
+        end
+    end
+
+    local fullPath = inst:GetFullName()
+    local serializedArgs = {}
+    for _, a in ipairs(rawArgs or {}) do
+        table.insert(serializedArgs, Serializer.serializeValue(a))
+    end
+
+    local logEntry = {
+        id = #RemoteSpyEngine.Logs + 1,
+        timestamp = os.date("%H:%M:%S"),
+        unixTime = os.time(),
+        name = inst.Name,
+        className = className or inst.ClassName,
+        method = method,
+        direction = direction,
+        path = fullPath,
+        args = serializedArgs,
+        rawArgs = rawArgs or {},
+        argCount = #(rawArgs or {}),
+        returnValue = returnVal and Serializer.serializeValue(returnVal) or nil,
+        caller = {
+            scriptPath = callingScript and callingScript:GetFullName() or "Unknown Script",
+            line = line or 0,
+            source = source or "N/A",
+            isCClosure = isC,
+            isExecutor = isExec
+        },
+        blocked = RemoteSpyEngine.BlockedRemotes[inst] == true
+    }
+
+    table.insert(RemoteSpyEngine.Logs, 1, logEntry)
+    if #RemoteSpyEngine.Logs > RemoteSpyEngine.MaxLogs then
+        table.remove(RemoteSpyEngine.Logs)
+    end
+end
+
+local function setupRemoteInterception()
+    -- Clear old listeners
+    for _, conn in ipairs(RemoteSpyEngine.Listeners) do
+        pcall(function() conn:Disconnect() end)
+    end
+    RemoteSpyEngine.Listeners = {}
+
+    -- 1. Hook Incoming RemoteEvents
+    local function hookRE(inst)
+        if not (inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent")) then return end
+        local ok, conn = pcall(function()
+            return inst.OnClientEvent:Connect(function(...)
+                if not RemoteSpyEngine.Active then return end
+                recordRemoteLog(inst, inst.ClassName, "OnClientEvent", "SERVER -> CLIENT", { ... })
+            end)
+        end)
+        if ok and conn then table.insert(RemoteSpyEngine.Listeners, conn) end
+    end
+
+    -- 2. Hook Incoming BindableEvents
+    local function hookBE(inst)
+        if not inst:IsA("BindableEvent") then return end
+        local ok, conn = pcall(function()
+            return inst.Event:Connect(function(...)
+                if not RemoteSpyEngine.Active then return end
+                recordRemoteLog(inst, "BindableEvent", "Event", "CLIENT -> CLIENT", { ... })
+            end)
+        end)
+        if ok and conn then table.insert(RemoteSpyEngine.Listeners, conn) end
+    end
+
+    -- Initial scan
+    for _, inst in ipairs(game:GetDescendants()) do
+        if inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") then
+            hookRE(inst)
+        elseif inst:IsA("BindableEvent") then
+            hookBE(inst)
+        end
+    end
+
+    -- DescendantAdded listener
+    local descConn = game.DescendantAdded:Connect(function(inst)
+        if inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") then
+            hookRE(inst)
+        elseif inst:IsA("BindableEvent") then
+            hookBE(inst)
+        end
+    end)
+    table.insert(RemoteSpyEngine.Listeners, descConn)
+
+    -- 3. Metamethod __namecall Hook (CLIENT -> SERVER)
+    if hookmetamethod and getrawmetatable then
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            local args = { ... }
+
+            if RemoteSpyEngine.Active and typeof(self) == "Instance" then
+                if (method == "FireServer" or method == "fireServer") and (self:IsA("RemoteEvent") or self:IsA("UnreliableRemoteEvent")) then
+                    if RemoteSpyEngine.BlockedRemotes[self] then return end
+                    recordRemoteLog(self, self.ClassName, method, "CLIENT -> SERVER", args)
+                elseif (method == "InvokeServer" or method == "invokeServer") and self:IsA("RemoteFunction") then
+                    if RemoteSpyEngine.BlockedRemotes[self] then return end
+                    recordRemoteLog(self, "RemoteFunction", method, "CLIENT -> SERVER", args)
+                    local res = oldNamecall(self, ...)
+                    recordRemoteLog(self, "RemoteFunction", "InvokeServer [Return]", "SERVER -> CLIENT", { res })
+                    return res
+                elseif (method == "Fire" or method == "fire") and self:IsA("BindableEvent") then
+                    if RemoteSpyEngine.BlockedRemotes[self] then return end
+                    recordRemoteLog(self, "BindableEvent", method, "CLIENT -> CLIENT", args)
+                elseif (method == "Invoke" or method == "invoke") and self:IsA("BindableFunction") then
+                    if RemoteSpyEngine.BlockedRemotes[self] then return end
+                    recordRemoteLog(self, "BindableFunction", method, "CLIENT -> CLIENT", args)
+                end
+            end
+
+            return oldNamecall(self, ...)
+        end)
+    end
+
+    -- 4. Function Hooks for direct indexing
+    if hookfunction then
+        pcall(function()
+            local rf = Instance.new("RemoteFunction")
+            local re = Instance.new("RemoteEvent")
+
+            local oldFire; oldFire = hookfunction(re.FireServer, function(self, ...)
+                if RemoteSpyEngine.Active and typeof(self) == "Instance" and RemoteSpyEngine.BlockedRemotes[self] then return end
+                if RemoteSpyEngine.Active and typeof(self) == "Instance" and (self:IsA("RemoteEvent") or self:IsA("UnreliableRemoteEvent")) then
+                    recordRemoteLog(self, self.ClassName, "FireServer", "CLIENT -> SERVER", { ... })
+                end
+                return oldFire(self, ...)
+            end)
+
+            local oldInvoke; oldInvoke = hookfunction(rf.InvokeServer, function(self, ...)
+                if RemoteSpyEngine.Active and typeof(self) == "Instance" and RemoteSpyEngine.BlockedRemotes[self] then return end
+                if RemoteSpyEngine.Active and typeof(self) == "Instance" and self:IsA("RemoteFunction") then
+                    recordRemoteLog(self, "RemoteFunction", "InvokeServer", "CLIENT -> SERVER", { ... })
+                end
+                return oldInvoke(self, ...)
+            end)
+
+            rf:Destroy()
+            re:Destroy()
+        end)
+    end
+end
+
+-- Initialize on load
+setupRemoteInterception()
+pcall(DexEngine.bypassAnticheat)
+
+function DexEngine.startRemoteListener(blockIgnored)
+    RemoteSpyEngine.Active = true
+    setupRemoteInterception()
+    return { status = "Remote listener started", active = true, hookedListeners = #RemoteSpyEngine.Listeners }
+end
+
+function DexEngine.stopRemoteListener()
+    RemoteSpyEngine.Active = false
+    return { status = "Remote listener paused", active = false }
+end
+
+function DexEngine.getRemoteLogs(remoteName, className, direction, maxLogs, searchQuery)
+    maxLogs = maxLogs or 50
+    remoteName = remoteName and remoteName:lower() or nil
+    className = className and className ~= "" and className or nil
+    direction = direction and direction:upper() or "ALL"
+    searchQuery = searchQuery and searchQuery:lower() or nil
+
+    local filtered = {}
+    for _, log in ipairs(RemoteSpyEngine.Logs) do
+        if #filtered >= maxLogs then break end
+
+        local match = true
+        if remoteName and not log.name:lower():find(remoteName, 1, true) then
+            match = false
+        end
+        if match and className and log.className ~= className then
+            match = false
+        end
+        if match and direction ~= "ALL" then
+            if direction == "OUTGOING" and not (log.direction == "CLIENT -> SERVER" or log.direction == "Outgoing") then
+                match = false
+            elseif direction == "INCOMING" and not (log.direction == "SERVER -> CLIENT" or log.direction == "Incoming") then
+                match = false
+            end
+        end
+        if match and searchQuery then
+            local textMatch = log.name:lower():find(searchQuery, 1, true)
+                or log.path:lower():find(searchQuery, 1, true)
+                or log.method:lower():find(searchQuery, 1, true)
+                or log.caller.scriptPath:lower():find(searchQuery, 1, true)
+            if not textMatch then match = false end
+        end
+
+        if match then
+            table.insert(filtered, {
+                id = log.id,
+                timestamp = log.timestamp,
+                name = log.name,
+                className = log.className,
+                method = log.method,
+                direction = log.direction,
+                path = log.path,
+                argCount = log.argCount,
+                args = log.args,
+                returnValue = log.returnValue,
+                caller = log.caller,
+                blocked = log.blocked
+            })
+        end
+    end
+
+    return {
+        totalLogsCaptured = #RemoteSpyEngine.Logs,
+        totalOutgoing = RemoteSpyEngine.Stats.Outgoing,
+        totalIncoming = RemoteSpyEngine.Stats.Incoming,
+        active = RemoteSpyEngine.Active,
+        returnedCount = #filtered,
+        logs = filtered
+    }
+end
+
+function DexEngine.clearRemoteLogs()
+    RemoteSpyEngine.Logs = {}
+    if getgenv then getgenv()._MCP_RemoteLogs = RemoteSpyEngine.Logs end
+    RemoteSpyEngine.Stats.Outgoing = 0
+    RemoteSpyEngine.Stats.Incoming = 0
+    return { status = "Cleared remote logs" }
+end
+
+function DexEngine.generateRemoteCode(logIndex, codeType)
+    logIndex = logIndex or 1
+    codeType = codeType or "call" -- "call" or "hook"
+
+    local entry = nil
+    for _, log in ipairs(RemoteSpyEngine.Logs) do
+        if log.id == logIndex then
+            entry = log
+            break
+        end
+    end
+    if not entry then
+        entry = RemoteSpyEngine.Logs[1]
+    end
+    if not entry then
+        return { error = "No remote log entry found at index " .. tostring(logIndex) }
+    end
+
+    local fullPath = entry.path or ('game:GetService("ReplicatedStorage").' .. entry.name)
+    local argsFormatted = {}
+    for _, arg in ipairs(entry.args or {}) do
+        if type(arg) == "table" and arg.__type then
+            table.insert(argsFormatted, tostring(arg.X or arg.Name or arg.Hex or ""))
+        else
+            table.insert(argsFormatted, HttpService:JSONEncode(arg))
+        end
+    end
+    local argsStr = table.concat(argsFormatted, ", ")
+
+    if codeType == "hook" then
+        local hookCode = string.format([[-- Intercept & Modify %s
+local oldNamecall; oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+    local method = getnamecallmethod()
+    local args = {...}
+    if self:GetFullName() == %s and (method == "%s" or method == "%s") then
+        print("[Cobalt Hook] Intercepted %s", ...)
+        -- Modify args or return custom response:
+    end
+    return oldNamecall(self, ...)
+end)]], entry.name, SerializeString(fullPath), entry.method, entry.method:lower(), entry.name)
+
+        return {
+            logId = entry.id,
+            remoteName = entry.name,
+            codeType = "hook",
+            code = hookCode
+        }
+    else
+        local callCode
+        if entry.className == "RemoteFunction" then
+            callCode = string.format([[-- Invoke %s
+local Remote = %s
+local result = Remote:InvokeServer(%s)
+print("Remote returned:", result)
+]], entry.name, fullPath, argsStr)
+        else
+            callCode = string.format([[-- Fire %s
+local Remote = %s
+Remote:FireServer(%s)
+]], entry.name, fullPath, argsStr)
+        end
+
+        return {
+            logId = entry.id,
+            remoteName = entry.name,
+            codeType = "call",
+            code = callCode
+        }
+    end
+end
+
+function DexEngine.blockRemote(path, blocked)
+    local inst, err = resolvePath(path)
+    if not inst then return { error = err } end
+    if blocked == nil then blocked = true end
+
+    RemoteSpyEngine.BlockedRemotes[inst] = blocked
+    return {
+        path = inst:GetFullName(),
+        name = inst.Name,
+        blocked = blocked,
+        status = blocked and "Remote blocked from firing" or "Remote unblocked"
+    }
+end
+
+function DexEngine.ignoreRemote(path, ignored)
+    local inst, err = resolvePath(path)
+    if not inst then return { error = err } end
+    if ignored == nil then ignored = true end
+
+    RemoteSpyEngine.IgnoredRemotes[inst] = ignored
+    return {
+        path = inst:GetFullName(),
+        name = inst.Name,
+        ignored = ignored,
+        status = ignored and "Remote ignored from spy logging" or "Remote unignored"
+    }
+end
+
+function DexEngine.replayRemote(logIndex)
+    local entry = nil
+    for _, log in ipairs(RemoteSpyEngine.Logs) do
+        if log.id == logIndex then
+            entry = log
+            break
+        end
+    end
+    if not entry then
+        entry = RemoteSpyEngine.Logs[1]
+    end
+    if not entry then
+        return { error = "No remote log entry found at index " .. tostring(logIndex) }
+    end
+
+    local inst, err = resolvePath(entry.path)
+    if not inst then return { error = "Remote instance not found: " .. tostring(err) } end
+
+    local cleanArgs = {}
+    for _, a in ipairs(entry.rawArgs or {}) do
+        table.insert(cleanArgs, a)
+    end
+
+    if entry.className == "RemoteFunction" then
+        local ok, res = pcall(function()
+            return inst:InvokeServer(table.unpack(cleanArgs))
+        end)
+        if not ok then return { error = "Replay InvokeServer failed: " .. tostring(res) } end
+        return { status = "Replayed InvokeServer successfully", returnValue = Serializer.serializeValue(res) }
+    elseif entry.className == "BindableFunction" then
+        local ok, res = pcall(function()
+            return inst:Invoke(table.unpack(cleanArgs))
+        end)
+        if not ok then return { error = "Replay Invoke failed: " .. tostring(res) } end
+        return { status = "Replayed Invoke successfully", returnValue = Serializer.serializeValue(res) }
+    elseif entry.className == "BindableEvent" then
+        local ok, res = pcall(function()
+            inst:Fire(table.unpack(cleanArgs))
+        end)
+        if not ok then return { error = "Replay Fire failed: " .. tostring(res) } end
+        return { status = "Replayed Fire successfully" }
+    else
+        local ok, res = pcall(function()
+            inst:FireServer(table.unpack(cleanArgs))
+        end)
+        if not ok then return { error = "Replay FireServer failed: " .. tostring(res) } end
+        return { status = "Replayed FireServer successfully" }
+    end
+end
+
 function DexEngine.listRemotes(parentPath, maxResults)
     local root, err = resolvePath(parentPath or "ReplicatedStorage")
     if not root then return { error = err } end
@@ -1256,7 +1735,9 @@ function DexEngine.listRemotes(parentPath, maxResults)
                 name = inst.Name,
                 className = inst.ClassName,
                 path = inst:GetFullName(),
-                parent = inst.Parent and inst.Parent.Name or "nil"
+                parent = inst.Parent and inst.Parent.Name or "nil",
+                isBlocked = RemoteSpyEngine.BlockedRemotes[inst] == true,
+                isIgnored = RemoteSpyEngine.IgnoredRemotes[inst] == true
             })
         end
     end
@@ -1535,11 +2016,33 @@ local function handleAction(action, params)
     elseif action == "get_players" then
         return DexEngine.getPlayers(params.include_backpack)
         
-    -- Remotes & Creation
+    -- Remotes, Interception & Remote Spy
     elseif action == "list_remotes" then
         return DexEngine.listRemotes(params.parent_path, params.max_results)
     elseif action == "fire_remote" then
         return DexEngine.fireRemote(params.path, params.args, params.is_invoke)
+    elseif action == "start_remote_listener" then
+        return DexEngine.startRemoteListener(params.block_ignored)
+    elseif action == "stop_remote_listener" then
+        return DexEngine.stopRemoteListener()
+    elseif action == "get_remote_logs" then
+        return DexEngine.getRemoteLogs(params.remote_name, params.class_name, params.direction, params.max_logs, params.search_query)
+    elseif action == "clear_remote_logs" then
+        return DexEngine.clearRemoteLogs()
+    elseif action == "generate_remote_code" then
+        return DexEngine.generateRemoteCode(params.log_index, params.code_type)
+    elseif action == "block_remote" then
+        return DexEngine.blockRemote(params.path, params.blocked ~= false)
+    elseif action == "unblock_remote" then
+        return DexEngine.blockRemote(params.path, false)
+    elseif action == "ignore_remote" then
+        return DexEngine.ignoreRemote(params.path, params.ignored ~= false)
+    elseif action == "unignore_remote" then
+        return DexEngine.ignoreRemote(params.path, false)
+    elseif action == "replay_remote" then
+        return DexEngine.replayRemote(params.log_index)
+    elseif action == "bypass_anticheat" then
+        return DexEngine.bypassAnticheat()
     elseif action == "create_instance" then
         return DexEngine.createInstance(params.class_name, params.parent_path, params.properties)
     elseif action == "destroy_instance" then

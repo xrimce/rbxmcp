@@ -661,7 +661,7 @@ async def dex_get_players(include_backpack: bool = True) -> str:
 
 
 # =========================================================================
-# 10. REMOTES & NETWORK
+# 10. REMOTES & NETWORK INTERCEPTION (COBALT SPY)
 # =========================================================================
 
 @mcp_app.tool()
@@ -702,6 +702,197 @@ async def dex_fire_remote(remote_path: str, args: Optional[List[Any]] = None, is
         return format_result(res)
     except Exception as e:
         return f"❌ Failed to call remote '{remote_path}': {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_start_remote_listener(block_ignored: bool = False) -> str:
+    """
+    Start or resume the Cobalt two-way Remote Spy / listener on the Roblox client.
+    Captures both Outgoing (__namecall FireServer/InvokeServer) and Incoming (OnClientEvent) network traffic.
+    """
+    try:
+        res = await session_manager.send_rpc("start_remote_listener", {
+            "block_ignored": block_ignored
+        })
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to start remote listener: {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_stop_remote_listener() -> str:
+    """
+    Pause / stop the active Remote Spy listener on the Roblox client.
+    """
+    try:
+        res = await session_manager.send_rpc("stop_remote_listener", {})
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to stop remote listener: {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_get_remote_logs(
+    remote_name: Optional[str] = None,
+    class_name: Optional[str] = None,
+    direction: Optional[str] = "ALL",
+    max_logs: int = 50,
+    search_query: Optional[str] = None
+) -> str:
+    """
+    Retrieve captured remote calls intercepted by the Cobalt Remote Spy.
+    Returns caller information (script path, line, closure type, isExecutor), timestamps, and serialized arguments.
+    
+    Args:
+        remote_name: Filter by remote name substring (e.g. 'Buy', 'Attack', 'Step').
+        class_name: Filter by ClassName ('RemoteEvent', 'RemoteFunction', 'UnreliableRemoteEvent', 'BindableEvent', 'BindableFunction').
+        direction: Filter by direction ('ALL', 'OUTGOING', 'INCOMING').
+        max_logs: Maximum number of log records to return (default: 50).
+        search_query: Free-text search across remote names, paths, methods, and calling scripts.
+    """
+    try:
+        res = await session_manager.send_rpc("get_remote_logs", {
+            "remote_name": remote_name,
+            "class_name": class_name,
+            "direction": direction,
+            "max_logs": max_logs,
+            "search_query": search_query
+        })
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to get remote logs: {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_clear_remote_logs() -> str:
+    """
+    Clear the in-memory Cobalt Remote Spy call logs buffer.
+    """
+    try:
+        res = await session_manager.send_rpc("clear_remote_logs", {})
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to clear remote logs: {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_generate_remote_code(log_index: int = 1, code_type: str = "call") -> str:
+    """
+    Generate clean, runnable Luau code for any captured remote call from the logs buffer.
+    
+    Args:
+        log_index: The log entry ID to generate code for (default: 1, most recent).
+        code_type: 'call' to generate a reproduction script, or 'hook' to generate an interception hookmetamethod template.
+    """
+    try:
+        res = await session_manager.send_rpc("generate_remote_code", {
+            "log_index": log_index,
+            "code_type": code_type
+        })
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to generate remote code: {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_block_remote(path: str, blocked: bool = True) -> str:
+    """
+    Block a RemoteEvent, RemoteFunction, or Bindable from executing or sending traffic across the network.
+    
+    Args:
+        path: Path to the remote instance (e.g. 'ReplicatedStorage.Remotes.BanPlayer').
+        blocked: True to block, False to unblock.
+    """
+    try:
+        res = await session_manager.send_rpc("block_remote", {
+            "path": path,
+            "blocked": blocked
+        })
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to set remote blocking for '{path}': {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_unblock_remote(path: str) -> str:
+    """
+    Unblock a previously blocked remote instance so it can fire normally again.
+    
+    Args:
+        path: Path to the remote instance.
+    """
+    try:
+        res = await session_manager.send_rpc("unblock_remote", {
+            "path": path
+        })
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to unblock remote '{path}': {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_ignore_remote(path: str, ignored: bool = True) -> str:
+    """
+    Ignore a remote from being recorded into the spy log buffer (filters spammy remotes).
+    
+    Args:
+        path: Path to the remote instance.
+        ignored: True to ignore, False to unignore.
+    """
+    try:
+        res = await session_manager.send_rpc("ignore_remote", {
+            "path": path,
+            "ignored": ignored
+        })
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to ignore remote '{path}': {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_unignore_remote(path: str) -> str:
+    """
+    Unignore a remote so it resumes being recorded in spy logs.
+    
+    Args:
+        path: Path to the remote instance.
+    """
+    try:
+        res = await session_manager.send_rpc("unignore_remote", {
+            "path": path
+        })
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to unignore remote '{path}': {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_replay_remote(log_index: int = 1) -> str:
+    """
+    Replay / re-fire an intercepted remote call using its exact recorded arguments.
+    
+    Args:
+        log_index: The log ID of the captured call to replay.
+    """
+    try:
+        res = await session_manager.send_rpc("replay_remote", {
+            "log_index": log_index
+        })
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to replay remote: {str(e)}"
+
+
+@mcp_app.tool()
+async def dex_bypass_anticheat() -> str:
+    """
+    Scan for and bypass active in-game client anticheats (such as Adonis Anti-Cheat).
+    """
+    try:
+        res = await session_manager.send_rpc("bypass_anticheat", {})
+        return format_result(res)
+    except Exception as e:
+        return f"❌ Failed to run anticheat bypass: {str(e)}"
 
 
 # =========================================================================
