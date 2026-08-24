@@ -19,12 +19,11 @@
     ===================================================================
 ]]
 
-local BRIDGE_HOST = "{{BRIDGE_HOST}}" ~= "{{" .. "BRIDGE_HOST}}" and "{{BRIDGE_HOST}}" or "127.0.0.1"
-local BRIDGE_PORT = {{BRIDGE_PORT}}
-if type(BRIDGE_PORT) ~= "number" then BRIDGE_PORT = 8765 end
+local DEFAULT_HOST = "{{BRIDGE_HOST}}" ~= "{{" .. "BRIDGE_HOST}}" and "{{BRIDGE_HOST}}" or "127.0.0.1"
+local DEFAULT_PORT = {{BRIDGE_PORT}}
+if type(DEFAULT_PORT) ~= "number" then DEFAULT_PORT = 8765 end
 
-local WS_URL = string.format("ws://%s:%d/ws", BRIDGE_HOST, BRIDGE_PORT)
-local HTTP_BASE = string.format("http://%s:%d", BRIDGE_HOST, BRIDGE_PORT)
+local SAVED_URL = (getgenv and getgenv()._RBXMCP_SAVED_URL) or string.format("http://%s:%d", DEFAULT_HOST, DEFAULT_PORT)
 
 -- Services
 local cloneref = cloneref or function(x) return x end
@@ -85,6 +84,16 @@ pcall(function()
     end)
 end)
 
+-- Forward declarations for Connection Manager
+local ConnectionManager = {
+    CurrentHttpUrl = SAVED_URL,
+    CurrentWsUrl = "ws://" .. DEFAULT_HOST .. ":" .. DEFAULT_PORT .. "/ws",
+    IsConnected = false,
+    ActiveSocket = nil,
+    PollActive = false,
+    ConnectModal = nil
+}
+
 -- =====================================================================
 -- HUD NOTIFICATION SYSTEM
 -- =====================================================================
@@ -141,7 +150,7 @@ titleLabel.Parent = mainPill
 
 local subLabel = Instance.new("TextLabel")
 subLabel.Name = "Sub"
-subLabel.Text = "Connecting to bridge..."
+subLabel.Text = "Click to Connect..."
 subLabel.Font = Enum.Font.Gotham
 subLabel.TextSize = 11
 subLabel.TextColor3 = Color3.fromRGB(150, 165, 185)
@@ -151,15 +160,28 @@ subLabel.BackgroundTransparency = 1
 subLabel.TextXAlignment = Enum.TextXAlignment.Left
 subLabel.Parent = mainPill
 
+-- Click pill to open Connect Prompt GUI
+local pillBtn = Instance.new("TextButton")
+pillBtn.Name = "PillClickTrigger"
+pillBtn.Text = ""
+pillBtn.Size = UDim2.new(1, 0, 1, 0)
+pillBtn.BackgroundTransparency = 1
+pillBtn.Parent = mainPill
+pillBtn.MouseButton1Click:Connect(function()
+    if ConnectionManager.showConnectModal then
+        ConnectionManager.showConnectModal(ConnectionManager.CurrentHttpUrl)
+    end
+end)
+
 function HUD.setConnected(connected, subText)
     if connected then
         statusDot.BackgroundColor3 = Color3.fromRGB(0, 230, 118)
         stroke.Color = Color3.fromRGB(0, 200, 83)
-        subLabel.Text = subText or string.format("Port %d | Active", BRIDGE_PORT)
+        subLabel.Text = subText or "Connected | Active"
     else
         statusDot.BackgroundColor3 = Color3.fromRGB(255, 82, 82)
         stroke.Color = Color3.fromRGB(42, 53, 72)
-        subLabel.Text = subText or "Disconnected"
+        subLabel.Text = subText or "Disconnected (Click to connect)"
     end
 end
 
@@ -169,9 +191,59 @@ function HUD.flashActivity(actionName)
     task.delay(1.5, function()
         if subLabel.TextColor3 == Color3.fromRGB(100, 181, 246) then
             subLabel.TextColor3 = Color3.fromRGB(150, 165, 185)
-            subLabel.Text = string.format("Port %d | Active", BRIDGE_PORT)
+            local cleanHost = ConnectionManager.CurrentHttpUrl:gsub("^https?://", "")
+            subLabel.Text = ConnectionManager.IsConnected and cleanHost or "Disconnected"
         end
     end)
+end
+
+-- =====================================================================
+-- URL NORMALIZATION & CONNECTION TESTING
+-- =====================================================================
+local function normalizeServerUrl(rawUrl)
+    rawUrl = tostring(rawUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    rawUrl = rawUrl:gsub("/+$", "")
+    if rawUrl == "" then
+        rawUrl = string.format("http://%s:%d", DEFAULT_HOST, DEFAULT_PORT)
+    end
+    if not rawUrl:match("^https?://") then
+        rawUrl = "http://" .. rawUrl
+    end
+    local isHttps = rawUrl:match("^https://") ~= nil
+    local hostPort = rawUrl:gsub("^https?://", "")
+    local wsBase = (isHttps and "wss://" or "ws://") .. hostPort .. "/ws"
+    return rawUrl, wsBase
+end
+
+local function testServerConnection(httpUrl)
+    local testUrl = httpUrl .. "/status"
+    local resultData = nil
+
+    if req then
+        local ok, res = pcall(function()
+            return req({
+                Url = testUrl,
+                Method = "GET",
+                Headers = { ["Accept"] = "application/json" }
+            })
+        end)
+        if ok and res and (res.StatusCode == 200 or res.Status == 200) then
+            local decOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+            if decOk and data and (data.status == "online" or data.status == "ok") then
+                return true, data
+            end
+        end
+    end
+
+    local okHttp, body = pcall(game.HttpGet, game, testUrl)
+    if okHttp and body then
+        local decOk, data = pcall(HttpService.JSONDecode, HttpService, body)
+        if decOk and data and (data.status == "online" or data.status == "ok") then
+            return true, data
+        end
+    end
+
+    return false, "Server unreachable at " .. testUrl .. ". Please make sure start.py is running."
 end
 
 -- =====================================================================
@@ -2081,7 +2153,7 @@ local function collectClientInfo()
     }
 end
 
-local function runWebSocketClient()
+local function runWebSocketClient(targetWsUrl)
     local wsConstructor = WebSocket and WebSocket.connect or (syn and syn.websocket and syn.websocket.connect)
     if not wsConstructor then
         return false, "WebSocket constructor unavailable"
@@ -2089,13 +2161,15 @@ local function runWebSocketClient()
 
     local ws
     local ok, err = pcall(function()
-        ws = wsConstructor(WS_URL)
+        ws = wsConstructor(targetWsUrl)
     end)
     if not ok or not ws then
         return false, "WebSocket connect failed: " .. tostring(err)
     end
 
-    HUD.setConnected(true, "WebSocket Connected")
+    ConnectionManager.ActiveSocket = ws
+    ConnectionManager.IsConnected = true
+    HUD.setConnected(true, "WS: " .. targetWsUrl:gsub("^wss?://", ""):gsub("/ws$", ""))
 
     pcall(function()
         ws:Send(HttpService:JSONEncode({
@@ -2106,7 +2180,7 @@ local function runWebSocketClient()
 
     local running = true
     task.spawn(function()
-        while running do
+        while running and ConnectionManager.IsConnected do
             task.wait(4)
             pcall(function()
                 ws:Send(HttpService:JSONEncode({
@@ -2140,18 +2214,22 @@ local function runWebSocketClient()
 
     ws.OnClose:Connect(function()
         running = false
+        ConnectionManager.IsConnected = false
+        ConnectionManager.ActiveSocket = nil
         HUD.setConnected(false, "WebSocket Closed")
     end)
 
     return true
 end
 
-local function runHttpPollingClient()
+local function runHttpPollingClient(targetHttpUrl)
     local clientId = "http_" .. LocalPlayer.UserId .. "_" .. HttpService:GenerateGUID(false):sub(1, 6)
-    HUD.setConnected(true, "HTTP Polling Mode")
+    ConnectionManager.PollActive = true
+    ConnectionManager.IsConnected = true
+    HUD.setConnected(true, "HTTP: " .. targetHttpUrl:gsub("^https?://", ""))
 
     task.spawn(function()
-        while true do
+        while ConnectionManager.PollActive do
             local pollPayload = {
                 client_id = clientId,
                 info = collectClientInfo()
@@ -2161,7 +2239,7 @@ local function runHttpPollingClient()
             local ok, postErr = pcall(function()
                 if req then
                     local r = req({
-                        Url = HTTP_BASE .. "/poll",
+                        Url = targetHttpUrl .. "/poll",
                         Method = "POST",
                         Headers = { ["Content-Type"] = "application/json" },
                         Body = HttpService:JSONEncode(pollPayload)
@@ -2171,7 +2249,7 @@ local function runHttpPollingClient()
             end)
 
             if ok and response then
-                HUD.setConnected(true, "HTTP Polling Connected")
+                HUD.setConnected(true, "HTTP: " .. targetHttpUrl:gsub("^https?://", ""))
                 if response.has_command and response.command then
                     local cmd = response.command
                     task.spawn(function()
@@ -2188,7 +2266,7 @@ local function runHttpPollingClient()
                         pcall(function()
                             if req then
                                 req({
-                                    Url = HTTP_BASE .. "/response",
+                                    Url = targetHttpUrl .. "/response",
                                     Method = "POST",
                                     Headers = { ["Content-Type"] = "application/json" },
                                     Body = HttpService:JSONEncode(reply)
@@ -2206,13 +2284,275 @@ local function runHttpPollingClient()
     end)
 end
 
-task.spawn(function()
-    print("[RBXMCP] Initializing Dex MCP Bridge...")
-    local wsOk, wsErr = runWebSocketClient()
-    if not wsOk then
-        print("[RBXMCP] WebSocket unavailable (" .. tostring(wsErr) .. "), falling back to HTTP Long-Polling...")
-        runHttpPollingClient()
-    else
-        print("[RBXMCP] Connected via WebSocket successfully!")
+function ConnectionManager.disconnect()
+    ConnectionManager.IsConnected = false
+    ConnectionManager.PollActive = false
+    if ConnectionManager.ActiveSocket then
+        pcall(function() ConnectionManager.ActiveSocket:Close() end)
+        ConnectionManager.ActiveSocket = nil
     end
+    HUD.setConnected(false, "Disconnected")
+end
+
+function ConnectionManager.startConnection(httpUrl, wsUrl)
+    ConnectionManager.disconnect()
+    ConnectionManager.CurrentHttpUrl = httpUrl
+    ConnectionManager.CurrentWsUrl = wsUrl
+
+    local hostPort = httpUrl:gsub("^https?://", "")
+    HUD.setConnected(false, "Connecting: " .. hostPort)
+
+    task.spawn(function()
+        print("[RBXMCP] Attempting WebSocket connection to " .. wsUrl .. "...")
+        local wsOk, wsErr = runWebSocketClient(wsUrl)
+        if not wsOk then
+            print("[RBXMCP] WebSocket unavailable (" .. tostring(wsErr) .. "), using HTTP Long-Polling on " .. httpUrl .. "...")
+            runHttpPollingClient(httpUrl)
+        else
+            print("[RBXMCP] Connected via WebSocket successfully to " .. wsUrl)
+        end
+    end)
+end
+
+-- =====================================================================
+-- INTERACTIVE CONNECT MODAL GUI
+-- =====================================================================
+function ConnectionManager.showConnectModal(initialUrl)
+    if ConnectionManager.ConnectModal then
+        pcall(function() ConnectionManager.ConnectModal:Destroy() end)
+        ConnectionManager.ConnectModal = nil
+    end
+
+    initialUrl = initialUrl or ConnectionManager.CurrentHttpUrl or string.format("http://%s:%d", DEFAULT_HOST, DEFAULT_PORT)
+
+    local modalGui = Instance.new("ScreenGui")
+    modalGui.Name = "RBXMCP_ConnectModal"
+    modalGui.ResetOnSpawn = false
+    pcall(function()
+        if syn and syn.protect_gui then syn.protect_gui(modalGui) end
+    end)
+    modalGui.Parent = guiParent
+    ConnectionManager.ConnectModal = modalGui
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Card"
+    frame.Size = UDim2.new(0, 430, 0, 240)
+    frame.Position = UDim2.new(0.5, -215, 0.45, -120)
+    frame.BackgroundColor3 = Color3.fromRGB(15, 18, 26)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = modalGui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(0, 210, 255)
+    stroke.Thickness = 1.5
+    stroke.Parent = frame
+
+    -- Top Header
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1, 0, 0, 36)
+    header.BackgroundColor3 = Color3.fromRGB(22, 28, 40)
+    header.BorderSizePixel = 0
+    header.Parent = frame
+
+    local hCorner = Instance.new("UICorner")
+    hCorner.CornerRadius = UDim.new(0, 10)
+    hCorner.Parent = header
+
+    local title = Instance.new("TextLabel")
+    title.Text = "⚡ Connect to RBX Dex MCP Server"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextColor3 = Color3.fromRGB(0, 225, 255)
+    title.Position = UDim2.new(0, 12, 0, 0)
+    title.Size = UDim2.new(1, -50, 1, 0)
+    title.BackgroundTransparency = 1
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Text = "✕"
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 14
+    closeBtn.TextColor3 = Color3.fromRGB(255, 95, 95)
+    closeBtn.Position = UDim2.new(1, -32, 0, 6)
+    closeBtn.Size = UDim2.new(0, 24, 0, 24)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(35, 25, 35)
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Parent = header
+
+    local closeCorner = Instance.new("UICorner")
+    closeCorner.CornerRadius = UDim.new(0, 6)
+    closeCorner.Parent = closeBtn
+    closeBtn.MouseButton1Click:Connect(function()
+        modalGui:Destroy()
+        ConnectionManager.ConnectModal = nil
+    end)
+
+    -- Subtitle
+    local subText = Instance.new("TextLabel")
+    subText.Text = "Type or confirm the server URL where start.py is running:"
+    subText.Font = Enum.Font.Gotham
+    subText.TextSize = 11.5
+    subText.TextColor3 = Color3.fromRGB(160, 175, 200)
+    subText.Position = UDim2.new(0, 14, 0, 44)
+    subText.Size = UDim2.new(1, -28, 0, 20)
+    subText.BackgroundTransparency = 1
+    subText.TextXAlignment = Enum.TextXAlignment.Left
+    subText.Parent = frame
+
+    -- URL Input Box Container
+    local inputContainer = Instance.new("Frame")
+    inputContainer.Size = UDim2.new(1, -28, 0, 36)
+    inputContainer.Position = UDim2.new(0, 14, 0, 70)
+    inputContainer.BackgroundColor3 = Color3.fromRGB(22, 28, 40)
+    inputContainer.BorderSizePixel = 0
+    inputContainer.Parent = frame
+
+    local inCorner = Instance.new("UICorner")
+    inCorner.CornerRadius = UDim.new(0, 6)
+    inCorner.Parent = inputContainer
+
+    local inStroke = Instance.new("UIStroke")
+    inStroke.Color = Color3.fromRGB(45, 60, 85)
+    inStroke.Thickness = 1.2
+    inStroke.Parent = inputContainer
+
+    local urlBox = Instance.new("TextBox")
+    urlBox.Text = initialUrl
+    urlBox.PlaceholderText = "http://127.0.0.1:8765"
+    urlBox.Font = Enum.Font.Code
+    urlBox.TextSize = 12.5
+    urlBox.TextColor3 = Color3.fromRGB(240, 245, 255)
+    urlBox.PlaceholderColor3 = Color3.fromRGB(110, 125, 150)
+    urlBox.Position = UDim2.new(0, 10, 0, 0)
+    urlBox.Size = UDim2.new(1, -20, 1, 0)
+    urlBox.BackgroundTransparency = 1
+    urlBox.TextXAlignment = Enum.TextXAlignment.Left
+    urlBox.ClearTextOnFocus = false
+    urlBox.Parent = inputContainer
+
+    -- Status Feedback Label
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.Text = "Ready to connect. Click 'Connect & Test' to verify."
+    statusLabel.Font = Enum.Font.GothamMedium
+    statusLabel.TextSize = 11
+    statusLabel.TextColor3 = Color3.fromRGB(150, 175, 205)
+    statusLabel.Position = UDim2.new(0, 14, 0, 114)
+    statusLabel.Size = UDim2.new(1, -28, 0, 32)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.TextWrapped = true
+    statusLabel.RichText = true
+    statusLabel.Parent = frame
+
+    -- Presets & Connect Row
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -28, 0, 34)
+    row.Position = UDim2.new(0, 14, 0, 156)
+    row.BackgroundTransparency = 1
+    row.Parent = frame
+
+    local function createButton(text, posX, width, bgColor, textColor)
+        local btn = Instance.new("TextButton")
+        btn.Text = text
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 11
+        btn.TextColor3 = textColor or Color3.fromRGB(240, 245, 255)
+        btn.BackgroundColor3 = bgColor or Color3.fromRGB(30, 40, 58)
+        btn.BorderSizePixel = 0
+        btn.Position = UDim2.new(0, posX, 0, 0)
+        btn.Size = UDim2.new(0, width, 1, 0)
+        btn.Parent = row
+
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = btn
+        return btn
+    end
+
+    local btnLocal = createButton("🏠 Localhost", 0, 95, Color3.fromRGB(32, 42, 60))
+    local btnLan = createButton("📱 Injected LAN", 102, 105, Color3.fromRGB(32, 42, 60))
+    local btnConnect = createButton("⚡ Connect & Test", 214, 188, Color3.fromRGB(0, 160, 230), Color3.fromRGB(255, 255, 255))
+
+    btnLocal.MouseButton1Click:Connect(function()
+        urlBox.Text = "http://127.0.0.1:8765"
+    end)
+
+    btnLan.MouseButton1Click:Connect(function()
+        urlBox.Text = string.format("http://%s:%d", DEFAULT_HOST, DEFAULT_PORT)
+    end)
+
+    local isTesting = false
+    local function executeConnectTest()
+        if isTesting then return end
+        isTesting = true
+        btnConnect.Text = "⏳ Testing..."
+        btnConnect.BackgroundColor3 = Color3.fromRGB(210, 150, 20)
+
+        local rawInput = urlBox.Text
+        local targetHttp, targetWs = normalizeServerUrl(rawInput)
+        statusLabel.TextColor3 = Color3.fromRGB(255, 215, 0)
+        statusLabel.Text = string.format("⏳ Testing connection to %s/status ...", targetHttp)
+
+        task.spawn(function()
+            local success, detail = testServerConnection(targetHttp)
+            if success then
+                statusLabel.TextColor3 = Color3.fromRGB(0, 230, 118)
+                statusLabel.Text = string.format("✅ Server verified online! Connecting to %s ...", targetHttp)
+                btnConnect.Text = "✅ Connected!"
+                btnConnect.BackgroundColor3 = Color3.fromRGB(0, 180, 80)
+
+                if getgenv then
+                    getgenv()._RBXMCP_SAVED_URL = targetHttp
+                end
+
+                ConnectionManager.startConnection(targetHttp, targetWs)
+
+                task.delay(0.6, function()
+                    pcall(function()
+                        if modalGui and modalGui.Parent then modalGui:Destroy() end
+                        ConnectionManager.ConnectModal = nil
+                    end)
+                end)
+            else
+                statusLabel.TextColor3 = Color3.fromRGB(255, 82, 82)
+                statusLabel.Text = string.format("❌ Connection failed! Error: %s", tostring(detail))
+                btnConnect.Text = "⚡ Retry Connection"
+                btnConnect.BackgroundColor3 = Color3.fromRGB(220, 50, 50)
+                isTesting = false
+            end
+        end)
+    end
+
+    btnConnect.MouseButton1Click:Connect(executeConnectTest)
+    urlBox.FocusLost:Connect(function(enterPressed)
+        if enterPressed then
+            executeConnectTest()
+        end
+    end)
+
+    -- Auto-test prefilled URL in background
+    task.spawn(function()
+        task.wait(0.2)
+        local initialHttp, _ = normalizeServerUrl(initialUrl)
+        local ok, _ = testServerConnection(initialHttp)
+        if ok then
+            statusLabel.TextColor3 = Color3.fromRGB(0, 220, 180)
+            statusLabel.Text = "🟢 Server detected on " .. initialHttp .. ". Click 'Connect & Test' to start!"
+        end
+    end)
+end
+
+-- =====================================================================
+-- INITIALIZATION ENTRYPOINT
+-- =====================================================================
+task.spawn(function()
+    print("[RBXMCP] Displaying Connect GUI Prompt...")
+    ConnectionManager.showConnectModal(SAVED_URL)
 end)
